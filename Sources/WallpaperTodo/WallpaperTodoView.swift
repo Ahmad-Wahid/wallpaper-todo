@@ -1,7 +1,15 @@
 import SwiftUI
 
+enum TodoScope: String, CaseIterable, Identifiable {
+    case daily = "Daily"
+    case weekly = "Weekly"
+
+    var id: String { rawValue }
+}
+
 struct WallpaperTodoView: View {
     @Bindable var store: TodoStore
+    @State private var scope: TodoScope = .daily
     @State private var newTodoTitle: String = ""
     @State private var hoveredTodoId: UUID?
 
@@ -27,12 +35,32 @@ struct WallpaperTodoView: View {
         .preferredColorScheme(.dark)
     }
 
+    private var activeTodos: [TodoItem] {
+        scope == .daily ? store.currentTodos : store.currentWeekTodos
+    }
+
+    private var activeCompletedCount: Int {
+        scope == .daily ? store.completedCount : store.weeklyCompletedCount
+    }
+
     private var headerView: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
+            Picker("Scope", selection: $scope) {
+                ForEach(TodoScope.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
             HStack(spacing: 12) {
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
-                        store.goToPreviousDay()
+                        if scope == .daily {
+                            store.goToPreviousDay()
+                        } else {
+                            store.goToPreviousWeek()
+                        }
                     }
                 } label: {
                     Image(systemName: "chevron.left")
@@ -41,25 +69,25 @@ struct WallpaperTodoView: View {
                         .background(Color.white.opacity(0.1), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Previous Day")
+                .help(scope == .daily ? "Previous Day" : "Previous Week")
 
                 Spacer()
 
                 VStack(spacing: 4) {
-                    Text(store.formattedSelectedDate)
+                    Text(scope == .daily ? store.formattedSelectedDate : store.formattedSelectedWeek)
                         .font(.system(size: 20, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
 
                     HStack(spacing: 8) {
-                        if store.isToday {
-                            Text("Today")
+                        if (scope == .daily && store.isToday) || (scope == .weekly && store.isThisWeek) {
+                            Text(scope == .daily ? "Today" : "This Week")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(Color.accentColor.opacity(0.3), in: Capsule())
                                 .foregroundStyle(Color.accentColor)
                         } else {
-                            Button("Jump to Today") {
+                            Button(scope == .daily ? "Jump to Today" : "Jump to This Week") {
                                 withAnimation(.snappy(duration: 0.2)) {
                                     store.goToToday()
                                 }
@@ -72,8 +100,8 @@ struct WallpaperTodoView: View {
                             .foregroundStyle(.white.opacity(0.85))
                         }
 
-                        if !store.currentTodos.isEmpty {
-                            Text("• \(store.completedCount)/\(store.currentTodos.count) done")
+                        if !activeTodos.isEmpty {
+                            Text("• \(activeCompletedCount)/\(activeTodos.count) done")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.6))
                         }
@@ -84,7 +112,11 @@ struct WallpaperTodoView: View {
 
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
-                        store.goToNextDay()
+                        if scope == .daily {
+                            store.goToNextDay()
+                        } else {
+                            store.goToNextWeek()
+                        }
                     }
                 } label: {
                     Image(systemName: "chevron.right")
@@ -93,7 +125,7 @@ struct WallpaperTodoView: View {
                         .background(Color.white.opacity(0.1), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Next Day")
+                .help(scope == .daily ? "Next Day" : "Next Week")
             }
         }
         .padding(.horizontal, 24)
@@ -102,7 +134,10 @@ struct WallpaperTodoView: View {
 
     private var inputView: some View {
         HStack(spacing: 10) {
-            TextField("Add a task for this day...", text: $newTodoTitle)
+            TextField(
+                scope == .daily ? "Add a task for this day..." : "Add a goal for this week...",
+                text: $newTodoTitle
+            )
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
                 .padding(.horizontal, 14)
@@ -135,13 +170,13 @@ struct WallpaperTodoView: View {
 
     @ViewBuilder
     private var todoListView: some View {
-        if store.currentTodos.isEmpty {
+        if activeTodos.isEmpty {
             VStack(spacing: 10) {
                 Spacer()
                 Image(systemName: "checklist")
                     .font(.system(size: 36))
                     .foregroundStyle(.white.opacity(0.25))
-                Text("No tasks for this day")
+                Text(scope == .daily ? "No tasks for this day" : "No goals for this week")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white.opacity(0.45))
                 Spacer()
@@ -150,7 +185,7 @@ struct WallpaperTodoView: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    ForEach(store.currentTodos) { item in
+                    ForEach(activeTodos) { item in
                         todoRow(item)
                     }
                 }
@@ -164,7 +199,11 @@ struct WallpaperTodoView: View {
         HStack(spacing: 12) {
             Button {
                 withAnimation(.snappy(duration: 0.15)) {
-                    store.toggleTodo(id: item.id)
+                    if scope == .daily {
+                        store.toggleTodo(id: item.id)
+                    } else {
+                        store.toggleWeeklyTodo(id: item.id)
+                    }
                 }
             } label: {
                 Image(systemName: item.isCompleted ? "checkmark.circle.fill" : "circle")
@@ -182,7 +221,11 @@ struct WallpaperTodoView: View {
             if hoveredTodoId == item.id {
                 Button {
                     withAnimation(.snappy(duration: 0.15)) {
-                        store.deleteTodo(id: item.id)
+                        if scope == .daily {
+                            store.deleteTodo(id: item.id)
+                        } else {
+                            store.deleteWeeklyTodo(id: item.id)
+                        }
                     }
                 } label: {
                     Image(systemName: "trash")
@@ -210,7 +253,11 @@ struct WallpaperTodoView: View {
         let title = newTodoTitle
         newTodoTitle = ""
         withAnimation(.snappy(duration: 0.2)) {
-            store.addTodo(title: title)
+            if scope == .daily {
+                store.addTodo(title: title)
+            } else {
+                store.addWeeklyTodo(title: title)
+            }
         }
     }
 }

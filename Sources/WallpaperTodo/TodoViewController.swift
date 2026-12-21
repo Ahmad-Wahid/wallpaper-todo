@@ -1,16 +1,131 @@
 import AppKit
 
+private final class DraggableTodoRowView: NSView {
+    let itemId: UUID
+
+    init(itemId: UUID) {
+        self.itemId = itemId
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit is NSButton ? hit : nil
+    }
+}
+
+private final class ReorderableListStackView: NSStackView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    var onMove: ((UUID, Int) -> Void)?
+
+    private var draggingItemId: UUID?
+    private var lastDragY: CGFloat?
+    private var dragOffsetY: CGFloat = 0
+    private var floatingPreview: NSImageView?
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let row = arrangedSubviews.compactMap({ $0 as? DraggableTodoRowView }).first(where: { $0.frame.contains(point) }) {
+            draggingItemId = row.itemId
+            lastDragY = point.y
+            dragOffsetY = point.y - row.frame.origin.y
+
+            let preview = makePreview(for: row)
+            preview.frame = row.frame
+            addSubview(preview)
+            floatingPreview = preview
+            row.alphaValue = 0.3
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let itemId = draggingItemId, let lastY = lastDragY else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let currentY = convert(event.locationInWindow, from: nil).y
+        if let preview = floatingPreview {
+            var frame = preview.frame
+            frame.origin.y = currentY - dragOffsetY
+            preview.frame = frame
+        }
+
+        let deltaY = currentY - lastY
+        let stepThreshold: CGFloat = 24
+        if deltaY >= stepThreshold {
+            lastDragY = currentY
+            onMove?(itemId, -1)
+            keepPreviewOnTop(for: itemId)
+        } else if deltaY <= -stepThreshold {
+            lastDragY = currentY
+            onMove?(itemId, 1)
+            keepPreviewOnTop(for: itemId)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        floatingPreview?.removeFromSuperview()
+        floatingPreview = nil
+        for view in arrangedSubviews {
+            view.alphaValue = 1.0
+        }
+        draggingItemId = nil
+        lastDragY = nil
+        super.mouseUp(with: event)
+    }
+
+    private func keepPreviewOnTop(for itemId: UUID) {
+        for view in arrangedSubviews {
+            if let row = view as? DraggableTodoRowView, row.itemId == itemId {
+                row.alphaValue = 0.3
+            } else {
+                view.alphaValue = 1.0
+            }
+        }
+        if let preview = floatingPreview {
+            preview.removeFromSuperview()
+            addSubview(preview)
+        }
+    }
+
+    private func makePreview(for row: NSView) -> NSImageView {
+        let image = NSImage(size: row.bounds.size)
+        if let rep = row.bitmapImageRepForCachingDisplay(in: row.bounds) {
+            row.cacheDisplay(in: row.bounds, to: rep)
+            image.addRepresentation(rep)
+        }
+        let imageView = NSImageView(image: image)
+        imageView.wantsLayer = true
+        imageView.layer?.cornerRadius = 10
+        imageView.layer?.shadowColor = NSColor.black.cgColor
+        imageView.layer?.shadowOpacity = 0.45
+        imageView.layer?.shadowRadius = 8
+        imageView.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        return imageView
+    }
+}
+
 @MainActor
 final class TodoViewController: NSViewController, NSTextFieldDelegate {
     private let store: TodoStore
 
     private let cardView = NSView()
+    private let scopeControl = NSSegmentedControl(labels: ["Daily", "Weekly"], trackingMode: .selectOne, target: nil, action: nil)
+    private let headerDivider = NSView()
     private let dateLabel = NSTextField(labelWithString: "")
     private let subtitleButton = NSButton(title: "", target: nil, action: nil)
     private let inputField = NSTextField()
     private let addButton = NSButton()
     private let scrollView = NSScrollView()
-    private let listStack = NSStackView()
+    private let listStack = ReorderableListStackView()
     private let emptyLabel = NSTextField(labelWithString: "No tasks for this day")
 
     init(store: TodoStore) {
@@ -31,6 +146,15 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         setupHeader()
         setupInput()
         setupList()
+        listStack.onMove = { [weak self] itemId, direction in
+            guard let self else { return }
+            if self.isWeekly {
+                self.store.moveWeeklyTodo(id: itemId, direction: direction)
+            } else {
+                self.store.moveTodo(id: itemId, direction: direction)
+            }
+            self.refreshUI()
+        }
         refreshUI()
     }
 
@@ -51,7 +175,16 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         ])
     }
 
+    private var isWeekly: Bool {
+        scopeControl.selectedSegment == 1
+    }
+
     private func setupHeader() {
+        scopeControl.selectedSegment = 0
+        scopeControl.target = self
+        scopeControl.action = #selector(didChangeScope)
+        scopeControl.translatesAutoresizingMaskIntoConstraints = false
+
         let prevButton = makeNavButton(symbol: "chevron.left", action: #selector(didTapPrev))
         let nextButton = makeNavButton(symbol: "chevron.right", action: #selector(didTapNext))
 
@@ -72,47 +205,55 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         centerStack.spacing = 4
         centerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let divider = NSView()
-        divider.wantsLayer = true
-        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
-        divider.translatesAutoresizingMaskIntoConstraints = false
+        headerDivider.wantsLayer = true
+        headerDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        headerDivider.translatesAutoresizingMaskIntoConstraints = false
 
+        cardView.addSubview(scopeControl)
         cardView.addSubview(prevButton)
         cardView.addSubview(centerStack)
         cardView.addSubview(nextButton)
-        cardView.addSubview(divider)
+        cardView.addSubview(headerDivider)
 
         NSLayoutConstraint.activate([
+            scopeControl.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            scopeControl.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 16),
+
             prevButton.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 20),
-            prevButton.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 22),
+            prevButton.topAnchor.constraint(equalTo: scopeControl.bottomAnchor, constant: 12),
             prevButton.widthAnchor.constraint(equalToConstant: 32),
             prevButton.heightAnchor.constraint(equalToConstant: 32),
 
             nextButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -20),
-            nextButton.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 22),
+            nextButton.topAnchor.constraint(equalTo: scopeControl.bottomAnchor, constant: 12),
             nextButton.widthAnchor.constraint(equalToConstant: 32),
             nextButton.heightAnchor.constraint(equalToConstant: 32),
 
             centerStack.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
-            centerStack.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 18),
+            centerStack.topAnchor.constraint(equalTo: scopeControl.bottomAnchor, constant: 8),
             centerStack.leadingAnchor.constraint(greaterThanOrEqualTo: prevButton.trailingAnchor, constant: 8),
             centerStack.trailingAnchor.constraint(lessThanOrEqualTo: nextButton.leadingAnchor, constant: -8),
 
-            divider.topAnchor.constraint(equalTo: centerStack.bottomAnchor, constant: 16),
-            divider.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
-            divider.heightAnchor.constraint(equalToConstant: 1)
+            headerDivider.topAnchor.constraint(equalTo: centerStack.bottomAnchor, constant: 16),
+            headerDivider.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            headerDivider.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            headerDivider.heightAnchor.constraint(equalToConstant: 1)
         ])
     }
 
     private func setupInput() {
-        inputField.placeholderString = "Add a task for this day..."
+        inputField.placeholderString = "Add a task for this day... (Shift+Enter for new line)"
         inputField.isBordered = false
         inputField.drawsBackground = true
         inputField.backgroundColor = NSColor.white.withAlphaComponent(0.08)
         inputField.textColor = .white
         inputField.font = NSFont.systemFont(ofSize: 14)
         inputField.focusRingType = .none
+        inputField.usesSingleLineMode = false
+        inputField.lineBreakMode = .byWordWrapping
+        inputField.cell?.wraps = true
+        inputField.cell?.isScrollable = false
+        inputField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         inputField.wantsLayer = true
         inputField.layer?.cornerRadius = 10
         inputField.delegate = self
@@ -132,9 +273,10 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         cardView.addSubview(addButton)
 
         NSLayoutConstraint.activate([
-            inputField.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 92),
+            inputField.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: 14),
             inputField.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 20),
-            inputField.heightAnchor.constraint(equalToConstant: 36),
+            inputField.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            inputField.heightAnchor.constraint(lessThanOrEqualToConstant: 120),
 
             addButton.leadingAnchor.constraint(equalTo: inputField.trailingAnchor, constant: 10),
             addButton.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -20),
@@ -184,16 +326,24 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
     }
 
     func refreshUI() {
-        dateLabel.stringValue = store.formattedSelectedDate
+        let todos = isWeekly ? store.currentWeekTodos : store.currentTodos
+        let completed = isWeekly ? store.weeklyCompletedCount : store.completedCount
 
-        let countText = store.currentTodos.isEmpty
+        dateLabel.stringValue = isWeekly ? store.formattedSelectedWeek : store.formattedSelectedDate
+        inputField.placeholderString = isWeekly
+            ? "Add a goal for this week... (Shift+Enter for new line)"
+            : "Add a task for this day... (Shift+Enter for new line)"
+        emptyLabel.stringValue = isWeekly ? "No goals for this week" : "No tasks for this day"
+
+        let countText = todos.isEmpty
             ? ""
-            : "  •  \(store.completedCount)/\(store.currentTodos.count) done"
-        if store.isToday {
-            subtitleButton.title = "Today\(countText)"
+            : "  •  \(completed)/\(todos.count) done"
+        let isCurrentPeriod = isWeekly ? store.isThisWeek : store.isToday
+        if isCurrentPeriod {
+            subtitleButton.title = (isWeekly ? "This Week" : "Today") + countText
             subtitleButton.contentTintColor = NSColor.controlAccentColor
         } else {
-            subtitleButton.title = "Jump to Today\(countText)"
+            subtitleButton.title = (isWeekly ? "Jump to This Week" : "Jump to Today") + countText
             subtitleButton.contentTintColor = NSColor.white.withAlphaComponent(0.75)
         }
 
@@ -202,11 +352,10 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
             arranged.removeFromSuperview()
         }
 
-        let todos = store.currentTodos
         emptyLabel.isHidden = !todos.isEmpty
 
-        for item in todos {
-            let row = makeTodoRow(item)
+        for (index, item) in todos.enumerated() {
+            let row = makeTodoRow(item, canMoveUp: index > 0, canMoveDown: index < todos.count - 1)
             listStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
         }
@@ -226,8 +375,8 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         return btn
     }
 
-    private func makeTodoRow(_ item: TodoItem) -> NSView {
-        let row = NSView()
+    private func makeTodoRow(_ item: TodoItem, canMoveUp: Bool, canMoveDown: Bool) -> NSView {
+        let row = DraggableTodoRowView(itemId: item.id)
         row.wantsLayer = true
         row.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
         row.layer?.cornerRadius = 10
@@ -256,8 +405,26 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
             .strikethroughStyle: item.isCompleted ? NSUnderlineStyle.single.rawValue : 0
         ]
         titleLabel.attributedStringValue = NSAttributedString(string: item.title, attributes: attrs)
-        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 0
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let upBtn = makeRowActionButton(
+            symbol: "chevron.up",
+            accessibilityDescription: "Move Up",
+            enabled: canMoveUp,
+            action: #selector(didTapMoveUp(_:)),
+            id: item.id
+        )
+
+        let downBtn = makeRowActionButton(
+            symbol: "chevron.down",
+            accessibilityDescription: "Move Down",
+            enabled: canMoveDown,
+            action: #selector(didTapMoveDown(_:)),
+            id: item.id
+        )
 
         let deleteBtn = NSButton()
         deleteBtn.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete")
@@ -270,6 +437,8 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
 
         row.addSubview(checkBtn)
         row.addSubview(titleLabel)
+        row.addSubview(upBtn)
+        row.addSubview(downBtn)
         row.addSubview(deleteBtn)
 
         NSLayoutConstraint.activate([
@@ -281,8 +450,19 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
             checkBtn.heightAnchor.constraint(equalToConstant: 24),
 
             titleLabel.leadingAnchor.constraint(equalTo: checkBtn.trailingAnchor, constant: 8),
-            titleLabel.trailingAnchor.constraint(equalTo: deleteBtn.leadingAnchor, constant: -8),
-            titleLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: upBtn.leadingAnchor, constant: -6),
+            titleLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
+            titleLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+
+            upBtn.trailingAnchor.constraint(equalTo: downBtn.leadingAnchor, constant: -2),
+            upBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            upBtn.widthAnchor.constraint(equalToConstant: 22),
+            upBtn.heightAnchor.constraint(equalToConstant: 22),
+
+            downBtn.trailingAnchor.constraint(equalTo: deleteBtn.leadingAnchor, constant: -4),
+            downBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            downBtn.widthAnchor.constraint(equalToConstant: 22),
+            downBtn.heightAnchor.constraint(equalToConstant: 22),
 
             deleteBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -10),
             deleteBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
@@ -293,13 +473,25 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         return row
     }
 
+    @objc private func didChangeScope() {
+        refreshUI()
+    }
+
     @objc private func didTapPrev() {
-        store.goToPreviousDay()
+        if isWeekly {
+            store.goToPreviousWeek()
+        } else {
+            store.goToPreviousDay()
+        }
         refreshUI()
     }
 
     @objc private func didTapNext() {
-        store.goToNextDay()
+        if isWeekly {
+            store.goToNextWeek()
+        } else {
+            store.goToNextDay()
+        }
         refreshUI()
     }
 
@@ -311,25 +503,80 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
     @objc private func didTapAdd() {
         let title = inputField.stringValue
         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        store.addTodo(title: title)
+        if isWeekly {
+            store.addWeeklyTodo(title: title)
+        } else {
+            store.addTodo(title: title)
+        }
         inputField.stringValue = ""
         refreshUI()
     }
 
     @objc private func didTapToggle(_ sender: NSButton) {
         guard let raw = sender.identifier?.rawValue, let id = UUID(uuidString: raw) else { return }
-        store.toggleTodo(id: id)
+        if isWeekly {
+            store.toggleWeeklyTodo(id: id)
+        } else {
+            store.toggleTodo(id: id)
+        }
         refreshUI()
     }
 
     @objc private func didTapDelete(_ sender: NSButton) {
         guard let raw = sender.identifier?.rawValue, let id = UUID(uuidString: raw) else { return }
-        store.deleteTodo(id: id)
+        if isWeekly {
+            store.deleteWeeklyTodo(id: id)
+        } else {
+            store.deleteTodo(id: id)
+        }
         refreshUI()
+    }
+
+    @objc private func didTapMoveUp(_ sender: NSButton) {
+        moveTodo(sender, direction: -1)
+    }
+
+    @objc private func didTapMoveDown(_ sender: NSButton) {
+        moveTodo(sender, direction: 1)
+    }
+
+    private func moveTodo(_ sender: NSButton, direction: Int) {
+        guard let raw = sender.identifier?.rawValue, let id = UUID(uuidString: raw) else { return }
+        if isWeekly {
+            store.moveWeeklyTodo(id: id, direction: direction)
+        } else {
+            store.moveTodo(id: id, direction: direction)
+        }
+        refreshUI()
+    }
+
+    private func makeRowActionButton(
+        symbol: String,
+        accessibilityDescription: String,
+        enabled: Bool,
+        action: Selector,
+        id: UUID
+    ) -> NSButton {
+        let btn = NSButton()
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityDescription)
+        btn.isBordered = false
+        btn.isEnabled = enabled
+        btn.contentTintColor = enabled
+            ? NSColor.white.withAlphaComponent(0.6)
+            : NSColor.white.withAlphaComponent(0.18)
+        btn.target = self
+        btn.action = action
+        btn.identifier = NSUserInterfaceItemIdentifier(id.uuidString)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        return btn
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            }
             didTapAdd()
             return true
         }

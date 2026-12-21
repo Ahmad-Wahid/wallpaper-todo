@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let originXKey = "WallpaperWindowOriginX"
     private let originYKey = "WallpaperWindowOriginY"
+    private let widthKey = "WallpaperWindowWidth"
+    private let heightKey = "WallpaperWindowHeight"
 
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -46,8 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func initialFrame(for screen: NSScreen) -> NSRect {
-        let width: CGFloat = 540
-        let height: CGFloat = 640
+        let savedWidth = UserDefaults.standard.double(forKey: widthKey)
+        let savedHeight = UserDefaults.standard.double(forKey: heightKey)
+        let width: CGFloat = savedWidth >= 380 ? savedWidth : 540
+        let height: CGFloat = savedHeight >= 420 ? savedHeight : 640
         if UserDefaults.standard.object(forKey: originXKey) != nil,
            UserDefaults.standard.object(forKey: originYKey) != nil {
             let x = UserDefaults.standard.double(forKey: originXKey)
@@ -66,10 +70,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let frame = initialFrame(for: screen)
         let window = WallpaperWindow(
             contentRect: frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
         )
+        window.minSize = NSSize(width: 380, height: 420)
+        window.maxSize = NSSize(width: 1200, height: 1200)
 
         // Sit just above Finder's desktop icon layer so clicks reach the UI, while staying below all normal app windows
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
@@ -93,6 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: window
         )
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowDidResize),
+            name: NSWindow.didResizeNotification,
+            object: window
+        )
+
         self.wallpaperWindow = window
     }
 
@@ -100,6 +113,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let origin = wallpaperWindow?.frame.origin else { return }
         UserDefaults.standard.set(origin.x, forKey: originXKey)
         UserDefaults.standard.set(origin.y, forKey: originYKey)
+    }
+
+    @objc private func windowDidResize() {
+        guard let size = wallpaperWindow?.frame.size else { return }
+        UserDefaults.standard.set(size.width, forKey: widthKey)
+        UserDefaults.standard.set(size.height, forKey: heightKey)
     }
 
     @objc private func screenDidChange() {

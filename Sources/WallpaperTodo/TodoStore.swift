@@ -55,6 +55,7 @@ enum WallpaperTheme: String, CaseIterable, Identifiable {
 final class TodoStore {
     var selectedDate: Date = Calendar.current.startOfDay(for: Date())
     var todosByDate: [String: [TodoItem]] = [:]
+    var todosByWeek: [String: [TodoItem]] = [:]
     var theme: WallpaperTheme {
         didSet {
             UserDefaults.standard.set(theme.rawValue, forKey: "WallpaperTheme")
@@ -83,10 +84,15 @@ final class TodoStore {
         return dir.appendingPathComponent("todos.json")
     }
 
+    private var weeklyStorageURL: URL {
+        storageURL.deletingLastPathComponent().appendingPathComponent("weekly_todos.json")
+    }
+
     init() {
         let savedTheme = UserDefaults.standard.string(forKey: "WallpaperTheme") ?? WallpaperTheme.midnight.rawValue
         self.theme = WallpaperTheme(rawValue: savedTheme) ?? .midnight
         load()
+        loadWeekly()
     }
 
     var currentDateKey: String {
@@ -109,6 +115,37 @@ final class TodoStore {
         currentTodos.filter(\.isCompleted).count
     }
 
+    var currentWeekStart: Date {
+        Calendar.current.dateInterval(of: .weekOfYear, for: selectedDate)?.start
+            ?? Calendar.current.startOfDay(for: selectedDate)
+    }
+
+    var currentWeekKey: String {
+        dateFormatter.string(from: currentWeekStart)
+    }
+
+    var isThisWeek: Bool {
+        Calendar.current.isDate(selectedDate, equalTo: Date(), toGranularity: .weekOfYear)
+    }
+
+    var formattedSelectedWeek: String {
+        let start = currentWeekStart
+        let end = Calendar.current.date(byAdding: .day, value: 6, to: start) ?? start
+        let startFormatter = DateFormatter()
+        startFormatter.dateFormat = "MMM d"
+        let endFormatter = DateFormatter()
+        endFormatter.dateFormat = "MMM d, yyyy"
+        return "\(startFormatter.string(from: start)) – \(endFormatter.string(from: end))"
+    }
+
+    var currentWeekTodos: [TodoItem] {
+        todosByWeek[currentWeekKey] ?? []
+    }
+
+    var weeklyCompletedCount: Int {
+        currentWeekTodos.filter(\.isCompleted).count
+    }
+
     func goToPreviousDay() {
         if let prev = Calendar.current.date(byAdding: .day, value: -1, to: selectedDate) {
             selectedDate = prev
@@ -123,6 +160,18 @@ final class TodoStore {
 
     func goToToday() {
         selectedDate = Calendar.current.startOfDay(for: Date())
+    }
+
+    func goToPreviousWeek() {
+        if let prev = Calendar.current.date(byAdding: .weekOfYear, value: -1, to: selectedDate) {
+            selectedDate = prev
+        }
+    }
+
+    func goToNextWeek() {
+        if let next = Calendar.current.date(byAdding: .weekOfYear, value: 1, to: selectedDate) {
+            selectedDate = next
+        }
     }
 
     func addTodo(title: String) {
@@ -153,6 +202,79 @@ final class TodoStore {
         save()
     }
 
+    func moveTodo(id: UUID, direction: Int) {
+        guard var list = todosByDate[currentDateKey],
+              moveItem(id: id, direction: direction, in: &list) else { return }
+        todosByDate[currentDateKey] = list
+        save()
+    }
+
+    func moveTodo(fromIndex: Int, toIndex: Int) {
+        guard var list = todosByDate[currentDateKey],
+              moveItem(fromIndex: fromIndex, toIndex: toIndex, in: &list) else { return }
+        todosByDate[currentDateKey] = list
+        save()
+    }
+
+    func addWeeklyTodo(title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var list = todosByWeek[currentWeekKey] ?? []
+        list.append(TodoItem(title: trimmed))
+        todosByWeek[currentWeekKey] = list
+        saveWeekly()
+    }
+
+    func toggleWeeklyTodo(id: UUID) {
+        guard var list = todosByWeek[currentWeekKey],
+              let index = list.firstIndex(where: { $0.id == id }) else { return }
+        list[index].isCompleted.toggle()
+        todosByWeek[currentWeekKey] = list
+        saveWeekly()
+    }
+
+    func deleteWeeklyTodo(id: UUID) {
+        guard var list = todosByWeek[currentWeekKey] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            todosByWeek.removeValue(forKey: currentWeekKey)
+        } else {
+            todosByWeek[currentWeekKey] = list
+        }
+        saveWeekly()
+    }
+
+    func moveWeeklyTodo(id: UUID, direction: Int) {
+        guard var list = todosByWeek[currentWeekKey],
+              moveItem(id: id, direction: direction, in: &list) else { return }
+        todosByWeek[currentWeekKey] = list
+        saveWeekly()
+    }
+
+    func moveWeeklyTodo(fromIndex: Int, toIndex: Int) {
+        guard var list = todosByWeek[currentWeekKey],
+              moveItem(fromIndex: fromIndex, toIndex: toIndex, in: &list) else { return }
+        todosByWeek[currentWeekKey] = list
+        saveWeekly()
+    }
+
+    private func moveItem(id: UUID, direction: Int, in list: inout [TodoItem]) -> Bool {
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return false }
+        let targetIndex = index + direction
+        guard list.indices.contains(targetIndex) else { return false }
+        list.swapAt(index, targetIndex)
+        return true
+    }
+
+    private func moveItem(fromIndex: Int, toIndex: Int, in list: inout [TodoItem]) -> Bool {
+        guard list.indices.contains(fromIndex),
+              list.indices.contains(toIndex),
+              fromIndex != toIndex else { return false }
+        let item = list.remove(at: fromIndex)
+        list.insert(item, at: toIndex)
+        return true
+    }
+
     private func load() {
         guard let data = try? Data(contentsOf: storageURL),
               let decoded = try? JSONDecoder().decode([String: [TodoItem]].self, from: data) else {
@@ -164,5 +286,18 @@ final class TodoStore {
     private func save() {
         guard let data = try? JSONEncoder().encode(todosByDate) else { return }
         try? data.write(to: storageURL, options: .atomic)
+    }
+
+    private func loadWeekly() {
+        guard let data = try? Data(contentsOf: weeklyStorageURL),
+              let decoded = try? JSONDecoder().decode([String: [TodoItem]].self, from: data) else {
+            return
+        }
+        todosByWeek = decoded
+    }
+
+    private func saveWeekly() {
+        guard let data = try? JSONEncoder().encode(todosByWeek) else { return }
+        try? data.write(to: weeklyStorageURL, options: .atomic)
     }
 }
