@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+WallpaperTodo.app/
+.DS_Store
