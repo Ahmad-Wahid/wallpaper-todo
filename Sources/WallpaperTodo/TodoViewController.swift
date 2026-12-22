@@ -1,5 +1,10 @@
 import AppKit
 
+private final class BackgroundImageView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class DraggableTodoRowView: NSView {
     let itemId: UUID
 
@@ -27,7 +32,9 @@ private final class ReorderableListStackView: NSStackView {
     private var draggingItemId: UUID?
     private var lastDragY: CGFloat?
     private var dragOffsetY: CGFloat = 0
+    private var didDrag: Bool = false
     private var floatingPreview: NSImageView?
+    var onClickRow: ((UUID) -> Void)?
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
@@ -35,6 +42,7 @@ private final class ReorderableListStackView: NSStackView {
             draggingItemId = row.itemId
             lastDragY = point.y
             dragOffsetY = point.y - row.frame.origin.y
+            didDrag = false
 
             let preview = makePreview(for: row)
             preview.frame = row.frame
@@ -59,6 +67,9 @@ private final class ReorderableListStackView: NSStackView {
         }
 
         let deltaY = currentY - lastY
+        if abs(deltaY) >= 4 {
+            didDrag = true
+        }
         let stepThreshold: CGFloat = 24
         if deltaY >= stepThreshold {
             lastDragY = currentY
@@ -77,8 +88,12 @@ private final class ReorderableListStackView: NSStackView {
         for view in arrangedSubviews {
             view.alphaValue = 1.0
         }
+        if let itemId = draggingItemId, !didDrag {
+            onClickRow?(itemId)
+        }
         draggingItemId = nil
         lastDragY = nil
+        didDrag = false
         super.mouseUp(with: event)
     }
 
@@ -118,6 +133,8 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
     private let store: TodoStore
 
     private let cardView = NSView()
+    private let backgroundImageView = BackgroundImageView()
+    private let backgroundOverlayView = NSView()
     private let scopeControl = NSSegmentedControl(labels: ["Daily", "Weekly"], trackingMode: .selectOne, target: nil, action: nil)
     private let headerDivider = NSView()
     private let dateLabel = NSTextField(labelWithString: "")
@@ -155,6 +172,13 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
             }
             self.refreshUI()
         }
+        listStack.onClickRow = { [weak self] itemId in
+            guard let self else { return }
+            let todos = self.isWeekly ? self.store.currentWeekTodos : self.store.currentTodos
+            guard let item = todos.first(where: { $0.id == itemId }),
+                  let firstURL = self.detectedURLs(in: item.title).first?.url else { return }
+            NSWorkspace.shared.open(firstURL)
+        }
         refreshUI()
     }
 
@@ -163,16 +187,59 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
         cardView.wantsLayer = true
         cardView.layer?.backgroundColor = NSColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 0.88).cgColor
         cardView.layer?.cornerRadius = 24
+        cardView.layer?.masksToBounds = true
         cardView.layer?.borderWidth = 1
         cardView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         view.addSubview(cardView)
+
+        backgroundImageView.wantsLayer = true
+        backgroundImageView.layer?.contentsGravity = .resizeAspectFill
+        backgroundImageView.layer?.masksToBounds = true
+        backgroundImageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        backgroundImageView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        backgroundImageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        backgroundImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        backgroundImageView.translatesAutoresizingMaskIntoConstraints = false
+        backgroundImageView.isHidden = true
+        cardView.addSubview(backgroundImageView)
+
+        backgroundOverlayView.wantsLayer = true
+        backgroundOverlayView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.5).cgColor
+        backgroundOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        backgroundOverlayView.isHidden = true
+        cardView.addSubview(backgroundOverlayView)
 
         NSLayoutConstraint.activate([
             cardView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             cardView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
             cardView.topAnchor.constraint(equalTo: view.topAnchor, constant: 20),
-            cardView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20)
+            cardView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20),
+
+            backgroundImageView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            backgroundImageView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            backgroundImageView.topAnchor.constraint(equalTo: cardView.topAnchor),
+            backgroundImageView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+
+            backgroundOverlayView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            backgroundOverlayView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            backgroundOverlayView.topAnchor.constraint(equalTo: cardView.topAnchor),
+            backgroundOverlayView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor)
         ])
+        reloadBackgroundImage()
+    }
+
+    func reloadBackgroundImage() {
+        if let path = UserDefaults.standard.string(forKey: "WallpaperBackgroundImagePath"),
+           let image = NSImage(contentsOfFile: path),
+           let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            backgroundImageView.layer?.contents = cgImage
+            backgroundImageView.isHidden = false
+            backgroundOverlayView.isHidden = false
+        } else {
+            backgroundImageView.layer?.contents = nil
+            backgroundImageView.isHidden = true
+            backgroundOverlayView.isHidden = true
+        }
     }
 
     private var isWeekly: Bool {
@@ -404,11 +471,28 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
                 : NSColor.white.withAlphaComponent(0.92),
             .strikethroughStyle: item.isCompleted ? NSUnderlineStyle.single.rawValue : 0
         ]
-        titleLabel.attributedStringValue = NSAttributedString(string: item.title, attributes: attrs)
+        let attributedTitle = NSMutableAttributedString(string: item.title, attributes: attrs)
+        for match in detectedURLs(in: item.title) {
+            attributedTitle.addAttributes([
+                .foregroundColor: item.isCompleted
+                    ? NSColor.systemBlue.withAlphaComponent(0.5)
+                    : NSColor.systemBlue,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ], range: match.range)
+        }
+        titleLabel.attributedStringValue = attributedTitle
         titleLabel.maximumNumberOfLines = 0
         titleLabel.lineBreakMode = .byWordWrapping
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let editBtn = makeRowActionButton(
+            symbol: "pencil",
+            accessibilityDescription: "Edit",
+            enabled: true,
+            action: #selector(didTapEdit(_:)),
+            id: item.id
+        )
 
         let upBtn = makeRowActionButton(
             symbol: "chevron.up",
@@ -437,6 +521,7 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
 
         row.addSubview(checkBtn)
         row.addSubview(titleLabel)
+        row.addSubview(editBtn)
         row.addSubview(upBtn)
         row.addSubview(downBtn)
         row.addSubview(deleteBtn)
@@ -450,9 +535,14 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
             checkBtn.heightAnchor.constraint(equalToConstant: 24),
 
             titleLabel.leadingAnchor.constraint(equalTo: checkBtn.trailingAnchor, constant: 8),
-            titleLabel.trailingAnchor.constraint(equalTo: upBtn.leadingAnchor, constant: -6),
+            titleLabel.trailingAnchor.constraint(equalTo: editBtn.leadingAnchor, constant: -6),
             titleLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
             titleLabel.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+
+            editBtn.trailingAnchor.constraint(equalTo: upBtn.leadingAnchor, constant: -2),
+            editBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            editBtn.widthAnchor.constraint(equalToConstant: 22),
+            editBtn.heightAnchor.constraint(equalToConstant: 22),
 
             upBtn.trailingAnchor.constraint(equalTo: downBtn.leadingAnchor, constant: -2),
             upBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
@@ -520,6 +610,55 @@ final class TodoViewController: NSViewController, NSTextFieldDelegate {
             store.toggleTodo(id: id)
         }
         refreshUI()
+    }
+
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    private func detectedURLs(in text: String) -> [(range: NSRange, url: URL)] {
+        guard let detector = Self.linkDetector else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return detector.matches(in: text, options: [], range: range).compactMap { match in
+            guard let url = match.url else { return nil }
+            return (match.range, url)
+        }
+    }
+
+    @objc private func didTapEdit(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let id = UUID(uuidString: raw) else { return }
+        let todos = isWeekly ? store.currentWeekTodos : store.currentTodos
+        guard let item = todos.first(where: { $0.id == id }) else { return }
+
+        let alert = NSAlert()
+        alert.messageText = isWeekly ? "Edit Weekly Goal" : "Edit Task"
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 120))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 120))
+        textView.isRichText = false
+        textView.font = NSFont.systemFont(ofSize: 14)
+        textView.string = item.title
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.textContainer?.widthTracksTextView = true
+        scroll.documentView = textView
+
+        alert.accessoryView = scroll
+        alert.window.initialFirstResponder = textView
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            if isWeekly {
+                store.updateWeeklyTodo(id: id, title: textView.string)
+            } else {
+                store.updateTodo(id: id, title: textView.string)
+            }
+            refreshUI()
+        }
     }
 
     @objc private func didTapDelete(_ sender: NSButton) {

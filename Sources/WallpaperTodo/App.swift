@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var todoVC: TodoViewController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         NSApp.setActivationPolicy(.accessory)
         setupWallpaperWindow()
         setupMenuBar()
@@ -33,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    private var isAlwaysOnTop = false
+    private let desktopWindowLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
     private let originXKey = "WallpaperWindowOriginX"
     private let originYKey = "WallpaperWindowOriginY"
     private let widthKey = "WallpaperWindowWidth"
@@ -64,6 +67,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSRect(x: x, y: y, width: width, height: height)
     }
 
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        NSApp.mainMenu = mainMenu
+    }
+
     private func setupWallpaperWindow() {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
 
@@ -78,7 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.maxSize = NSSize(width: 1200, height: 1200)
 
         // Sit just above Finder's desktop icon layer so clicks reach the UI, while staying below all normal app windows
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        window.level = desktopWindowLevel
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -163,6 +182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let alwaysOnTopItem = NSMenuItem(title: "Always on Top", action: #selector(toggleAlwaysOnTop(_:)), keyEquivalent: "")
+        alwaysOnTopItem.state = isAlwaysOnTop ? .on : .off
+        menu.addItem(alwaysOnTopItem)
+
+        menu.addItem(NSMenuItem(title: "Set Background Picture...", action: #selector(setBackgroundPicture), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Clear Background Picture", action: #selector(clearBackgroundPicture), keyEquivalent: ""))
+
         let launchItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
         launchItem.target = self
         launchItem.state = isLaunchAtLoginEnabled ? .on : .off
@@ -201,6 +227,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for item in menu.items {
                 item.state = (item == sender) ? .on : .off
             }
+        }
+    }
+
+    @objc private func setBackgroundPicture() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            UserDefaults.standard.set(url.path, forKey: "WallpaperBackgroundImagePath")
+            (NSApp.windows.first?.contentViewController as? TodoViewController)?.reloadBackgroundImage()
+        }
+    }
+
+    @objc private func clearBackgroundPicture() {
+        UserDefaults.standard.removeObject(forKey: "WallpaperBackgroundImagePath")
+        (NSApp.windows.first?.contentViewController as? TodoViewController)?.reloadBackgroundImage()
+    }
+
+    @objc private func toggleAlwaysOnTop(_ sender: NSMenuItem) {
+        isAlwaysOnTop.toggle()
+        sender.state = isAlwaysOnTop ? .on : .off
+        let targetWindow = NSApp.windows.first
+        targetWindow?.level = isAlwaysOnTop ? .floating : desktopWindowLevel
+        if isAlwaysOnTop {
+            targetWindow?.orderFrontRegardless()
         }
     }
 

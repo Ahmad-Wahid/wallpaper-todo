@@ -77,6 +77,18 @@ final class TodoStore {
         return formatter
     }()
 
+    private let weekStartFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter
+    }()
+
+    private let weekEndFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter
+    }()
+
     private var storageURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("WallpaperTodo", isDirectory: true)
@@ -131,11 +143,7 @@ final class TodoStore {
     var formattedSelectedWeek: String {
         let start = currentWeekStart
         let end = Calendar.current.date(byAdding: .day, value: 6, to: start) ?? start
-        let startFormatter = DateFormatter()
-        startFormatter.dateFormat = "MMM d"
-        let endFormatter = DateFormatter()
-        endFormatter.dateFormat = "MMM d, yyyy"
-        return "\(startFormatter.string(from: start)) – \(endFormatter.string(from: end))"
+        return "\(weekStartFormatter.string(from: start)) – \(weekEndFormatter.string(from: end))"
     }
 
     var currentWeekTodos: [TodoItem] {
@@ -202,6 +210,16 @@ final class TodoStore {
         save()
     }
 
+    func updateTodo(id: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var list = todosByDate[currentDateKey],
+              let index = list.firstIndex(where: { $0.id == id }) else { return }
+        list[index].title = trimmed
+        todosByDate[currentDateKey] = list
+        save()
+    }
+
     func moveTodo(id: UUID, direction: Int) {
         guard var list = todosByDate[currentDateKey],
               moveItem(id: id, direction: direction, in: &list) else { return }
@@ -241,6 +259,16 @@ final class TodoStore {
         } else {
             todosByWeek[currentWeekKey] = list
         }
+        saveWeekly()
+    }
+
+    func updateWeeklyTodo(id: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var list = todosByWeek[currentWeekKey],
+              let index = list.firstIndex(where: { $0.id == id }) else { return }
+        list[index].title = trimmed
+        todosByWeek[currentWeekKey] = list
         saveWeekly()
     }
 
